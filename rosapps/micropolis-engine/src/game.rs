@@ -183,10 +183,7 @@ impl Ui {
                 avg[c] = (sum[c] / (TILE * TILE) as u32) as u8;
             }
         }
-        let sounds = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("Sounds")))
-            .filter(|d| d.is_dir());
+        let sounds = rosapps_engine::files::app_dir().map(|d| d.join("Sounds")).filter(|d| d.is_dir());
         let classes = unsafe { std::slice::from_raw_parts(mp_tile_classes(), 1024) }.to_vec();
         Ui {
             page: P_CITY,

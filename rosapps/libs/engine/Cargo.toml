@@ -1,0 +1,10 @@
+[package]
+name = "rosapps-engine"
+version = "0.1.0"
+edition = "2021"
+description = "What every ROSAPPS engine shares: the broker's socket and picture, the frame drawn into it, RISC OS text and sprite files"
+license = "MIT"
+publish = false
+
+[dependencies]
+libc = "0.2"

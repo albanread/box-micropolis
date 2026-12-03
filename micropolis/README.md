@@ -1,5 +1,7 @@
 # MICROPOLIS — the city simulation, for the BOX and RISC OS 5
 
+**Licence: GNU GPL version 3 or later, with Electronic Arts' additional terms** (`LICENSE`, `gpl-3.0.txt`, `MicropolisGPLLicenseNotice.md`). The whole of this folder, our changes included, is GPL; so is !Metropole's engine (`../rosapps/micropolis-engine`), which compiles it in. !Metropole's Wimp front end is not: it is MIT, a separate program that runs the engine as its own process and talks to it over the ROSAPPS protocol, without linking it.
+
 *Started 24 October 2026.* Micropolis is the open-source release of the
 original SimCity, made by Electronic Arts in 2008 for the One Laptop Per
 Child project. This port takes its C++ engine and runs it on the BOX

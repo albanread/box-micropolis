@@ -1,5 +1,5 @@
 # Shared crop rectangles, in tiles: CITY x0 y0 w h  # what it shows
-# Cities: ../content/cities/<CITY>.cty
+# Cities: /Volumes/xc/BOX/src/A7232ToolChain-micropolis/rosgd/ports/micropolis/content/cities/<CITY>.cty
 # Render: render_city.py <cities>/<CITY>.cty ATLAS.png TILE_PX OUT.png x0 y0 w h
 scenario_detroit 80 38 24 16  # coast: river shore, seaport, stadium, road bridge, residential/commercial edge
 scenario_detroit 31 44 24 16  # dense downtown: high-density commercial + residential, police, roads with traffic

@@ -7,7 +7,7 @@
  * delete over malloc and free, and the aborts.  Only for the box's Linux
  * builds: elsewhere the system's C++ library is linked as usual.
  *
- * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Alban Read.  SPDX-License-Identifier: MIT
  */
 #include <string>
 #include <cstdio>

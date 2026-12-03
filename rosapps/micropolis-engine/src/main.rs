@@ -39,6 +39,7 @@ use std::os::raw::{c_char, c_float, c_int, c_void};
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
+use rosapps_engine::{files, Buffer};
 
 mod game;
 mod variants;
@@ -107,12 +108,12 @@ const PPMM_100: f64 = 3.54;
 // The tile map the presenter draws (rosgd/include/rosgd/tiles.h): its
 // block's layout, which this mirrors byte for byte
 const TL_MAGIC: u32 = 0x53454C54;
-const TL_VERSION: u32 = 3;
+const TL_VERSION: u32 = 4;
 const TL_MAP: usize = 128;
 const TL_SPRITES: usize = 256;
 const TL_CLASSES: usize = 1024;
-const TL_SPR_W: usize = 512;
-const TL_SPR_H: usize = 512;
+const TL_SPR_W: usize = 2048;
+const TL_SPR_H: usize = 1024;
 const TL_AT_MAP: usize = 64;
 const TL_AT_SPRITE: usize = TL_AT_MAP + TL_MAP * TL_MAP * 2;
 const TL_AT_OVL: usize = TL_AT_SPRITE + TL_SPRITES * 16;
@@ -134,6 +135,28 @@ const QUALITIES: [&str; 4] = ["Classic", "Smooth", "Enhanced", "HD"];
 const Q_RICH: u8 = 2;                           // tiles.h's ROS_TILES_Q_RICH
 const Q_HD: u8 = 3;                             // ours: the fine tiles (Tiles64), drawn rich
 const SPR_CELL: usize = 48;                     // the sprites' picture: 48-pixel cells
+/// the fine sprites' table, in their PNG's text (tiles-hd/sprites.py)
+const FINE_SPRITES_KEY: &str = "Micropolis sprites";
+
+/// where a fine sprite's frame is in its picture, and where its top left
+/// corner is from the classic frame's, in fine pixels (4 to a classic one)
+#[derive(Clone, Copy)]
+struct FineFrame {
+    kind: u32,
+    frame: u32,
+    sx: u16,
+    sy: u16,
+    sw: u16,
+    sh: u16,
+    dx: i32,
+    dy: i32,
+}
+
+/// the fine sprites: one picture the size of the block's, packed
+struct FineSprites {
+    pic: Image,
+    frames: Vec<FineFrame>,
+}
 
 #[repr(C)]
 struct Event {
@@ -289,10 +312,10 @@ struct Image {
 }
 
 fn decode(png_bytes: &[u8]) -> Option<Image> {
-    let mut dec = png::Decoder::new(png_bytes);
+    let mut dec = png::Decoder::new(std::io::Cursor::new(png_bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut r = dec.read_info().ok()?;
-    let mut buf = vec![0; r.output_buffer_size()];
+    let mut buf = vec![0; r.output_buffer_size()?];
     let info = r.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width as usize, info.height as usize);
     let mut px = vec![0u8; w * h * 4];
@@ -310,49 +333,6 @@ fn decode(png_bytes: &[u8]) -> Option<Image> {
 }
 
 // ── The page ──────────────────────────────────────────────────────────────
-
-struct Buffer {
-    base: *mut u8,
-    len: usize,
-}
-
-impl Buffer {
-    fn map() -> Option<Buffer> {
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(4, &mut st) } != 0 || st.st_size <= 0 {
-            return None;
-        }
-        let len = st.st_size as usize;
-        let p = unsafe {
-            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, 4, 0)
-        };
-        if p == libc::MAP_FAILED {
-            return None;
-        }
-        Some(Buffer { base: p as *mut u8, len })
-    }
-
-    /// the rectangle X0 Y0 X1 Y1 of the frame into the buffer: only the
-    /// columns that changed, so that a few squares cost a few squares
-    fn rect(&self, px: &[u8], w: usize, offset: usize, (x0, y0, x1, y1): (usize, usize, usize, usize)) {
-        let row = w * 4;
-        if offset + y1 * row > self.len || x1 > w {
-            return;
-        }
-        for y in y0..y1 {
-            let at = y * row + x0 * 4;
-            unsafe {
-                std::ptr::copy_nonoverlapping(px[at..].as_ptr(), self.base.add(offset + at), (x1 - x0) * 4);
-            }
-        }
-    }
-}
-
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        unsafe { libc::munmap(self.base as *mut c_void, self.len) };
-    }
-}
 
 // ── The engine ────────────────────────────────────────────────────────────
 
@@ -395,6 +375,7 @@ struct Engine {
     tiles_art: bool,                            // the pictures are in the block
     quality: u8,                                // the presenter's drawing (QUALITIES)
     fine: Option<Image>,                        // the 64-pixel tiles, if the application has them
+    fine_spr: Option<FineSprites>,              // and their sprites (Sprites64), drawn with them
     art_gen: u32,                               // the block's art, moved on when it changes
     art_fine: bool,                             // the block holds the fine tiles
     told_ticks: Vec<u8>,                        // the View menu's entries, as last told
@@ -409,15 +390,30 @@ struct Engine {
 }
 
 impl Engine {
+    /// "printpage N DPI PATH": the city as it is shown on a page of A4 for the printer, at its
+    /// own size or smaller (rosapps_picture::sprite::page).  Answers
+    /// "printpage 1 1".
+    fn print_page(&mut self, rest: &str) {
+        let mut w = rest.splitn(3, ' ');
+        let _n = w.next();
+        let dpi: u32 = w.next().and_then(|v| v.parse().ok()).unwrap_or(180);
+        let path = w.next().unwrap_or("").trim().to_string();
+        let page = rosapps_picture::sprite::page(&self.px, self.pw as u32, self.ph as u32, 90, dpi);
+        match std::fs::write(&path, page) {
+            Ok(()) => self.say("printpage 1 1".into()),
+            Err(e) => self.say(format!("error The page could not be made for the printer: {e}")),
+        }
+    }
+
     fn say(&mut self, s: String) {
         let _ = self.out.write_all(s.as_bytes());
         let _ = self.out.write_all(b"\n");
     }
 
-    /// a line of text for the user, in RISC OS Latin-1
+    /// a line of text for the user
     fn say_text(&mut self, kind: &str, text: &str) {
         let mut b = format!("{kind} ").into_bytes();
-        b.extend(text.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }));
+        b.extend(text.as_bytes());
         b.push(b'\n');
         let _ = self.out.write_all(&b);
     }
@@ -475,18 +471,14 @@ impl Engine {
     fn open(&mut self, path: &str) {
         let Ok(c) = CString::new(path) else { return };
         if unsafe { mp_load(self.city, c.as_ptr()) } == 0 {
-            self.say_text("error", &format!("{path} is not a city !Micropolis can read."));
+            self.say_text("error", &format!("{path} is not a city !Metropole can read."));
             return;
         }
         self.path = Some(path.to_string());
         // the city is its file's leaf, as RISC OS names it: HostFS's
         // ",a9c" type suffix off, and "/" (a RISC OS name's dot) a dot
-        let leaf = path.rsplit('/').next().unwrap_or(path);
-        let leaf = match leaf.rsplit_once(',') {
-            Some((name, t)) if t.len() == 3 && t.chars().all(|c| c.is_ascii_hexdigit()) => name,
-            _ => leaf,
-        };
-        let leaf = leaf.strip_suffix(".cty").unwrap_or(leaf);
+        let leaf = files::leaf(path).name;
+        let leaf = leaf.strip_suffix(".cty").unwrap_or(&leaf);
         if let Ok(n) = CString::new(leaf) {
             unsafe { mp_set_clean_name(self.city, n.as_ptr()) };
         }
@@ -932,7 +924,7 @@ impl Engine {
             self.buf = Buffer::map();
         }
         match self.buf.as_ref() {
-            Some(b) if at + tl_size(self.tiles.w, self.tiles.h) <= b.len => {}
+            Some(b) if at + tl_size(self.tiles.w, self.tiles.h) <= b.len() => {}
             _ => return,
         }
         self.tiles_at = Some(at);
@@ -961,7 +953,7 @@ impl Engine {
             return;                             // the broker is yet to copy the last
         }
         let Some(b) = self.buf.as_ref() else { return };
-        let base = unsafe { b.base.add(at) };
+        let base = unsafe { b.base().add(at) };
         let put16 = |off: usize, v: u16| unsafe { (base.add(off) as *mut u16).write_unaligned(v) };
         let put32 = |off: usize, v: u32| unsafe { (base.add(off) as *mut u32).write_unaligned(v) };
         let mut changed = false;
@@ -974,7 +966,7 @@ impl Engine {
             let art = if want_fine { self.fine.as_ref().unwrap() } else { &self.tiles };
             let (aw, ah) = (art.w, art.h);
             let tile = if want_fine { 64 } else { TILE };
-            if at + tl_size(aw, ah) > b.len {
+            if at + tl_size(aw, ah) > b.len() {
                 return;
             }
             self.art_gen += 1;
@@ -1016,9 +1008,20 @@ impl Engine {
                 }
                 std::ptr::copy_nonoverlapping(mp_tile_classes() as *const u8, base.add(TL_AT_CLS), TL_CLASSES * 4);
             }
-            // the sprites', a 48-pixel cell each
+            // the sprites': the fine ones as they are packed, or the
+            // classic ones a 48-pixel cell each
+            let fine_spr = if want_fine { self.fine_spr.as_ref() } else { None };
+            if let Some(fs) = fine_spr {
+                unsafe {
+                    std::ptr::write_bytes(base.add(TL_AT_SPR), 0, TL_SPR_W * TL_SPR_H * 4);
+                    std::ptr::copy_nonoverlapping(fs.pic.px.as_ptr(), base.add(TL_AT_SPR), fs.pic.px.len());
+                }
+            }
             let per_row = TL_SPR_W / SPR_CELL;
             for (i, (_, _, img)) in self.sprites.iter().enumerate() {
+                if fine_spr.is_some() {
+                    break;
+                }
                 let (cx, cy) = ((i % per_row) * SPR_CELL, (i / per_row) * SPR_CELL);
                 if cy + SPR_CELL > TL_SPR_H {
                     break;
@@ -1056,9 +1059,31 @@ impl Engine {
         sprites.truncate(n);
         if sprites != self.pub_sprites {
             let per_row = TL_SPR_W / SPR_CELL;
+            let fine_spr = if self.art_fine { self.fine_spr.as_ref() } else { None };
             let mut k = 0;
             for s in &sprites {
                 let frame = (s.frame - 1).max(0) as u32;
+                if let Some(fs) = fine_spr {
+                    // the fine frame, placed by its corner; a frame with no
+                    // picture (the train in a tunnel) is not drawn
+                    let Some(ff) = fs.frames.iter().find(|ff| ff.kind == s.kind as u32 && ff.frame == frame) else {
+                        continue;
+                    };
+                    let o = TL_AT_SPRITE + k * 16;
+                    put16(o, ((s.x + s.x_offset) * 4 + ff.dx) as i16 as u16);
+                    put16(o + 2, ((s.y + s.y_offset) * 4 + ff.dy) as i16 as u16);
+                    put16(o + 4, ff.sw);
+                    put16(o + 6, ff.sh);
+                    put16(o + 8, ff.sx);
+                    put16(o + 10, ff.sy);
+                    put16(o + 12, ff.sw);
+                    put16(o + 14, ff.sh);
+                    k += 1;
+                    if k == TL_SPRITES {
+                        break;
+                    }
+                    continue;
+                }
                 let Some(i) = self.sprites.iter().position(|(t, f, _)| *t == s.kind as u32 && *f == frame) else {
                     continue;
                 };
@@ -1252,7 +1277,7 @@ impl Engine {
 /// the fine tiles, Tiles64 beside the engine (a PNG: 16 tiles a row, 64
 /// pixels a tile, as the classic ones are laid out), if they are there
 fn fine_tiles() -> Option<Image> {
-    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let dir = files::app_dir()?;
     for name in ["Tiles64,b60", "Tiles64.png", "Tiles64"] {
         if let Ok(bytes) = std::fs::read(dir.join(name)) {
             if let Some(img) = decode(&bytes) {
@@ -1261,6 +1286,65 @@ fn fine_tiles() -> Option<Image> {
                 }
             }
         }
+    }
+    None
+}
+
+/// the fine sprites, Sprites64 beside the engine (tiles-hd/sprites.py: a
+/// PNG the size of the block's sprite picture, with a line of text a frame
+/// saying where it is), if they are there and whole
+fn fine_sprites() -> Option<FineSprites> {
+    let dir = files::app_dir()?;
+    for name in ["Sprites64,b60", "Sprites64.png", "Sprites64"] {
+        let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
+        let Some(pic) = decode(&bytes) else { continue };
+        if pic.w != TL_SPR_W || pic.h > TL_SPR_H {
+            continue;
+        }
+        let Some(table) = png_text(&bytes, FINE_SPRITES_KEY) else { continue };
+        let mut frames = Vec::new();
+        for line in table.lines() {
+            let v: Vec<i64> = line.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+            if v.len() != 8 || v[2] < 0 || v[3] < 0 || v[4] <= 0 || v[5] <= 0
+                || (v[2] + v[4]) as usize > pic.w || (v[3] + v[5]) as usize > pic.h {
+                continue;
+            }
+            frames.push(FineFrame {
+                kind: v[0] as u32,
+                frame: v[1] as u32,
+                sx: v[2] as u16,
+                sy: v[3] as u16,
+                sw: v[4] as u16,
+                sh: v[5] as u16,
+                dx: v[6] as i32,
+                dy: v[7] as i32,
+            });
+        }
+        if !frames.is_empty() {
+            return Some(FineSprites { pic, frames });
+        }
+    }
+    None
+}
+
+/// a PNG's tEXt chunk of that keyword
+fn png_text(bytes: &[u8], key: &str) -> Option<String> {
+    let mut at = 8;
+    while at + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().ok()?) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        let body = bytes.get(at + 8..at + 8 + len)?;
+        if kind == b"tEXt" {
+            if let Some(z) = body.iter().position(|&b| b == 0) {
+                if &body[..z] == key.as_bytes() {
+                    return Some(body[z + 1..].iter().map(|&b| b as char).collect());
+                }
+            }
+        }
+        if kind == b"IEND" {
+            break;
+        }
+        at += 12 + len;
     }
     None
 }
@@ -1308,6 +1392,7 @@ fn main() {
         tiles_art: false,
         quality: 2,
         fine: fine_tiles(),
+        fine_spr: fine_sprites(),
         art_gen: 0,
         art_fine: false,
         told_ticks: Vec::new(),
@@ -1320,7 +1405,7 @@ fn main() {
         pub_ovl: None,
         ui,
     };
-    e.say("hello micropolis 0.1 micropolis-engine".into());
+    e.say("hello metropole 0.2".into());
 
     let fd = 3;
     let mut input: Vec<u8> = Vec::new();
@@ -1348,9 +1433,8 @@ fn main() {
             input.extend_from_slice(&chunk[..n as usize]);
             while let Some(nl) = input.iter().position(|&c| c == b'\n') {
                 let raw: Vec<u8> = input.drain(..=nl).collect();
-                // what the user typed comes in RISC OS Latin-1
-                let line: String = raw[..raw.len() - 1].iter().map(|&c| c as char).collect();
-                let line = line.trim_end_matches('\r');
+                let line = rosapps_engine::text::whole_line(&raw);
+                let line = line.as_str();
                 let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
                 let nums: Vec<f64> = rest.split_whitespace().filter_map(|t| t.parse().ok()).collect();
                 let at = |i: usize| nums.get(i).copied().unwrap_or(0.0);
@@ -1358,6 +1442,7 @@ fn main() {
                     "new" => e.new_city(0),
                     "open" => e.open(rest.trim()),
                     "save" => e.save(rest.trim()),
+                    "printpage" => e.print_page(rest),
                     "page" if nums.len() == 4 => e.page(nums[0] as usize, nums[1] as usize, nums[2], nums[3] as usize),
                     "view" if nums.len() >= 2 => e.set_view(at(0).max(0.0), at(1).max(0.0)),
                     "tiles" if !nums.is_empty() => e.tiles_start(at(0) as usize),
